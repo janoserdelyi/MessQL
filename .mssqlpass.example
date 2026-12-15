@@ -7,9 +7,9 @@
 #
 # FORMAT
 #
-#     alias:host:port:database:user:password
+#     alias:host:port:database:user:password[:spn]
 #
-# One connection per line. There are always 6 fields separated by ':'.
+# One connection per line. 6 fields separated by ':', plus an optional 7th, the spn.
 #
 #   alias     a name you pass to -N/--alias, e.g. `messql -N dev`. Optional. When a line has
 #             no alias the field is empty, so the line STARTS WITH ':'.
@@ -18,10 +18,30 @@
 #   database  database to connect to. May be empty
 #   user      SQL login. Leave EMPTY for integrated (Kerberos) security, no password is used
 #   password  the SQL login's password. Leave EMPTY to be prompted for it
+#   spn       optional. The Kerberos service principal name to use, e.g. MSSQLSvc/host.example.com\:1433
+#             Only for integrated security. See KERBEROS SPN below. Just leave the field off if not needed
 #
 # Blank lines and lines starting with '#' are ignored.
 #
+# KERBEROS SPN
+#
+# Integrated security on macOS/Linux is Kerberos only (no NTLM fallback like SSMS on Windows). The
+# driver builds the service name MSSQLSvc/<host>:<port> from the host AFTER resolving it through DNS
+# (CNAMEs, and a reverse lookup for an IP). If DNS and Active Directory disagree, for example a
+# listener alias whose IP has a second PTR record, it asks for an SPN that AD doesn't have and you get
+#
+#     The target principal name is incorrect. Cannot generate SSPI context.
+#
+# even though SSMS on Windows connects. The spn field names the SPN outright and skips that guess.
+# It must be registered in AD for the SQL Server service account (`setspn -Q MSSQLSvc/host:1433`).
+# SPNs are usually registered under the server's REAL name (the listener/host), not a CNAME alias you
+# connect through, so use the name `host <alias>` says the alias points at, not the alias itself.
+# The SPN contains a ':' so it has to be escaped as '\:'. Same as typing --spn on the command line,
+# which wins over this field. It follows the alias only while -h and -p are left alone, because an SPN
+# belongs to one server. The 5 field format can't have one (that would look like an alias line).
+#
 # ESCAPING
+#
 #
 # ':' is the separator, so a field that contains one must escape it with a backslash, like .pgpass.
 # A literal backslash is written '\\'. A backslash before any other character is kept as is.
@@ -64,3 +84,6 @@ local:localhost::::
 
 # a password containing a colon (the password here is  pa:ss:word )
 vault:vault-sql.example.com:1433:appdb:app_user:pa\:ss\:word
+
+# alias, integrated security, with a Kerberos SPN override (note the escaped ':' in the SPN)
+listener:sql-alias.example.com:1433:appdb:::MSSQLSvc/real-listener.example.com\:1433

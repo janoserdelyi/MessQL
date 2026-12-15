@@ -9,6 +9,9 @@ public class Config
 	public string? Database { get; set; }
 	public string? User { get; set; }
 	public string? Password { get; set; }
+	// optional Kerberos service principal name (e.g. MSSQLSvc/host.example.com:1433) to use instead of
+	// the one the driver derives through DNS. same as --spn. null when the line has none
+	public string? ServerSpn { get; set; }
 
 	// the password is deliberately left out so this can't leak it into output
 	public override string ToString () {
