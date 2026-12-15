@@ -12,5 +12,6 @@ changelog*.txt
 *.csproj.user
 *.config
 *.sh
+!scripts/*.sh
 *.user
 

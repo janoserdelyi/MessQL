@@ -77,6 +77,7 @@ Options:
   -p, --port <port>          database server port (default: "1433") [default: 1433]
   -u, --username <username>  database user name
   -W, --password             force password prompt (should happen automatically) [default: False]
+  --spn <spn>                Kerberos service principal name to use, e.g. MSSQLSvc/host.example.com:1433
   --version                  Show version information
   -?, -h, --help             Show help and usage information
 ```
@@ -85,7 +86,7 @@ Options:
 You can have any number of lines in the config with each config formatted as
 
 ```
-alias:host:port:database:user:password
+alias:host:port:database:user:password[:spn]
 ```
 
 A line with no alias leaves the first field empty, so it starts with `:`
@@ -114,6 +115,102 @@ Without an alias, depending on which values you provide to the `MessQL` binary, 
 \pset null '∅'
 \timing on
 ```
+
+### Kerberos and SPNs
+
+An empty `user` in `~/.mssqlpass` (or no `-u`) means integrated security: you sign in with your Kerberos ticket instead of a password. Most of the time this just works. When it doesn't, the error is usually:
+
+```
+The target principal name is incorrect.  Cannot generate SSPI context.
+```
+
+#### What an SPN is
+
+A service principal name (SPN) is the name Active Directory knows a service by, so Kerberos can tell which account is running it. For SQL Server it looks like:
+
+```
+MSSQLSvc/<fully qualified host name>:<port>
+MSSQLSvc/sql01.example.com:1433
+```
+
+To connect with Kerberos, the client asks the domain controller for a ticket for that SPN. The ticket only works if the SPN is registered in AD against the account SQL Server runs as. If it isn't registered (or is registered to a different account) there is no ticket, and you get the error above.
+
+#### Why you might need to give one yourself
+
+The client has to work out the SPN from the server name you gave it, and macOS/Linux and Windows do that differently:
+
+- **Windows (SSMS)** uses the name you typed. If Kerberos still fails it quietly falls back to NTLM.
+- **macOS/Linux (MessQL)** first canonicalizes the host through DNS: it follows CNAMEs and, for an IP address, does a reverse (PTR) lookup. It builds the SPN from the result. There is no NTLM fallback, Kerberos is all there is.
+
+So a server can work from SSMS and fail from MessQL. Typical cases:
+
+- You connect through a CNAME alias (e.g. `sql-alias` pointing at `real-listener`, an availability group listener). The SPN is registered under the real name, never under the alias.
+- The server's IP has more than one PTR record, so the driver picks a name that has no SPN registered.
+
+`--spn` skips the guesswork and tells the driver exactly which SPN to ask for. You only need it when the error above happens. It has no effect with a SQL login (`-u`), which doesn't use Kerberos.
+
+#### How to find the SPN to use
+
+You need the SPN that actually exists in AD, so look it up rather than guessing.
+
+**The quick way:** [scripts/find-spn.sh](scripts/find-spn.sh) does steps 1 to 3 below for you. It is read only, and needs `host`, `ldapsearch` and a Kerberos ticket (`klist`). It prints the SPN and a ready to paste `~/.mssqlpass` line:
+
+```
+scripts/find-spn.sh -d mydb -N gms sql-alias.example.com
+```
+
+Options: `-p` port (default 1433), `-d` database and `-N` alias (only used to fill in the line), `-D` AD domain and `-S` domain controller (found through DNS by default). The manual steps are below if you want to see what it is doing.
+
+1. **Find what name the server really has.** Check what your alias points at, and what the IP resolves back to:
+
+   ```
+   host sql-alias.example.com
+   sql-alias.example.com is an alias for real-listener.example.com.
+   real-listener.example.com has address 10.1.2.3
+
+   host 10.1.2.3
+   3.2.1.10.in-addr.arpa domain name pointer real-listener.example.com.
+   3.2.1.10.in-addr.arpa domain name pointer some-other-name.example.com.
+   ```
+
+   The names in the `is an alias for` and `pointer` lines are the candidates. More than one pointer line is the second case above.
+
+2. **Ask AD which of them have an SPN registered.** On a Windows machine:
+
+   ```
+   setspn -Q MSSQLSvc/real-listener*
+   ```
+
+   On the Mac you need a valid ticket (`klist` to check, `kinit you@YOUR.REALM` to get one). Find a domain controller, then search for the SPN with `ldapsearch`:
+
+   ```
+   dig +short SRV _ldap._tcp.example.com
+   ldapsearch -LLL -Q -Y GSSAPI -H ldap://dc01.example.com -b "DC=example,DC=com" \
+     "(servicePrincipalName=MSSQLSvc/real-listener*)" sAMAccountName servicePrincipalName
+   ```
+
+   A match lists the account that owns the SPN and its `servicePrincipalName` values, usually both `MSSQLSvc/real-listener.example.com:1433` and `MSSQLSvc/real-listener.example.com`. A name with no match has no SPN, so it can't be used. Your DBA or AD admin can also tell you.
+
+3. **Use the one with the port**, `MSSQLSvc/real-listener.example.com:1433`, the port being the one you connect on.
+
+Then pass it:
+
+```
+messql -h sql-alias.example.com -d mydb --spn MSSQLSvc/real-listener.example.com:1433
+```
+
+#### Saving it in ~/.mssqlpass
+
+Put the SPN in `~/.mssqlpass` as an optional last field. It contains a `:`, so escape it as `\:`:
+
+```
+alias:host:port:database:user:password[:spn]
+gms:sql-alias.example.com:1433:mydb:::MSSQLSvc/real-listener.example.com\:1433
+```
+
+Then `messql -N gms` just works. `--spn` on the command line wins over the field. The field is only used while `-h` and `-p` are left as the alias has them, since an SPN belongs to one server. The older 5 field format can't carry an SPN.
+
+The lasting fix is for whoever owns AD/DNS to register the missing SPN or remove the stray PTR record, after which `--spn` isn't needed.
 
 ### Command history
 

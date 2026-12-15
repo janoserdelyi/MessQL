@@ -67,12 +67,18 @@ public class Program
 			Description = "connect using an alias from ~/.mssqlpass. -d, -h, -p and -u override its values"
 		};
 
+		// see the long note where the connection string is built
+		var spnOption = new Option<string> ("--spn") {
+			Description = "Kerberos service principal name to use, e.g. MSSQLSvc/host.example.com:1433. for \"target principal name is incorrect\" / \"cannot generate SSPI context\" errors"
+		};
+
 		rootCommand.Options.Add (aliasOption);
 		rootCommand.Options.Add (dbnameOption);
 		rootCommand.Options.Add (hostOption);
 		rootCommand.Options.Add (portOption);
 		rootCommand.Options.Add (usernameOption);
 		rootCommand.Options.Add (passwordpromptOption);
+		rootCommand.Options.Add (spnOption);
 
 		// System.CommandLine's built-in help option claims "-h", which shadows --host.
 		// like psql, "-h" means host. help stays available as "--help" and "-?"
@@ -94,6 +100,7 @@ public class Program
 			optionsConfig.Port = parseResult.GetValue (portOption);
 			optionsConfig.User = parseResult.GetValue (usernameOption)?.Trim ();
 			optionsConfig.PasswordPrompt = parseResult.GetValue (passwordpromptOption);
+			optionsConfig.ServerSpn = parseResult.GetValue (spnOption)?.Trim ();
 
 			hostGiven = parseResult.GetResult (hostOption) is { Implicit: false };
 			portGiven = parseResult.GetResult (portOption) is { Implicit: false };
@@ -110,6 +117,7 @@ public class Program
 
 		// look for matches in the config. first match is what gets used
 		Config? matchingConfig = null;
+		string? aliasSpn = null;
 
 		if (!string.IsNullOrEmpty (optionsConfig.Alias)) {
 			var aliasConfig = configs?.FirstOrDefault (c => string.Equals (c.Alias, optionsConfig.Alias, StringComparison.Ordinal));
@@ -146,6 +154,12 @@ public class Program
 			// was overridden, fall through to the regular matching below (and a prompt if nothing matches)
 			if (!hostGiven && !portGiven && !userGiven) {
 				matchingConfig = aliasConfig;
+			}
+
+			// an SPN names one server, so like the password it only follows the alias to the host and port
+			// it was written for. unlike the password, changing the user (-u) doesn't make it wrong
+			if (!hostGiven && !portGiven) {
+				aliasSpn = aliasConfig.ServerSpn;
 			}
 		}
 
@@ -184,6 +198,11 @@ public class Program
 			optionsConfig.Password = matchingConfig.Password;
 		}
 
+		// --spn typed on the command line wins, then the alias's, then a matching line's
+		if (string.IsNullOrEmpty (optionsConfig.ServerSpn)) {
+			optionsConfig.ServerSpn = !string.IsNullOrEmpty (aliasSpn) ? aliasSpn : matchingConfig?.ServerSpn;
+		}
+
 		if (optionsConfig.PasswordPrompt == true) {
 		passwordprompt:
 			Console.Write ("password : ");
@@ -215,6 +234,30 @@ public class Program
 
 		if (string.IsNullOrEmpty (optionsConfig.User)) {
 			connectionStringBuilder.IntegratedSecurity = true;
+
+			// KERBEROS SPN OVERRIDE (--spn)
+			//
+			// Integrated security on macOS/Linux is Kerberos only. There is no NTLM fallback like
+			// SSMS has on Windows. To get a ticket the driver must name the service it is talking to,
+			// an SPN of the form MSSQLSvc/<host>:<port>. Unlike Windows (which uses the name you typed),
+			// the cross-platform driver canonicalizes the host through DNS first: it follows CNAMEs and,
+			// for an IP address, does a reverse (PTR) lookup, then builds the SPN from the result.
+			//
+			// That breaks when DNS and Active Directory disagree. Typical case: you connect to an
+			// availability group listener alias (CNAME -> LISTENER), but the IP also has a second PTR
+			// record for the cluster name. The driver may build MSSQLSvc/<cluster name>:1433, which AD has
+			// no SPN for (or has on another account), and you get:
+			//
+			//     The target principal name is incorrect. Cannot generate SSPI context.
+			//
+			// SSMS on Windows can still connect because it asks for the SPN of the name you typed, or
+			// quietly falls back to NTLM. --spn skips the DNS guesswork and states the SPN outright.
+			// It must be one that really is registered in AD for the SQL Server service account
+			// (check with `setspn -Q MSSQLSvc/host.example.com:1433` on Windows). It has no effect
+			// with a SQL login, since that does not use Kerberos.
+			if (!string.IsNullOrEmpty (optionsConfig.ServerSpn)) {
+				connectionStringBuilder.ServerSPN = optionsConfig.ServerSpn;
+			}
 		} else {
 			connectionStringBuilder.UserID = optionsConfig.User;
 			connectionStringBuilder.Password = optionsConfig.Password ?? string.Empty;
@@ -1388,10 +1431,12 @@ Operating System
 
 	private static List<Config>? parseConfig () {
 		// in the spirit of .pgpass, with an alias bolted on the front :
-		// alias:host:port:database:user:password
+		// alias:host:port:database:user:password[:spn]
 		// a line with no alias starts with the ':' separator. see .mssqlpass.example
+		// the trailing Kerberos SPN is optional. it contains a ':' (MSSQLSvc/host:1433) so that must be escaped as '\:'
 		//
-		// the earlier 5 part format (host:port:database:user:password) is still read, as a line with no alias
+		// the earlier 5 part format (host:port:database:user:password) is still read, as a line with no alias.
+		// it can't take an spn, that would make 6 parts and be mistaken for an alias line
 
 		string homedir = Environment.GetFolderPath (Environment.SpecialFolder.UserProfile);
 		const string PASS_FILE = ".mssqlpass";
@@ -1418,14 +1463,16 @@ Operating System
 			string[] parts = splitPassLine (line);
 
 			// never echo a whole line. it holds a password
-			if (parts.Length != 5 && parts.Length != 6) {
-				Console.WriteLine ($"a {PASS_FILE} line with {parts.Length} parts is not valid. expected alias:host:port:database:user:password. skipping");
+			if (parts.Length < 5 || parts.Length > 7) {
+				Console.WriteLine ($"a {PASS_FILE} line with {parts.Length} parts is not valid. expected alias:host:port:database:user:password[:spn]. skipping");
 				continue;
 			}
 
 			// 5 parts is the earlier format with no alias
-			string alias = parts.Length == 6 ? parts[0].Trim () : string.Empty;
-			string[] values = parts.Length == 6 ? parts[1..] : parts;
+			string alias = parts.Length >= 6 ? parts[0].Trim () : string.Empty;
+			string[] values = parts.Length >= 6 ? parts[1..] : parts;
+			// 7 parts: the optional spn is the last one (values[5])
+			string? spn = values.Length > 5 && values[5].Trim ().Length > 0 ? values[5].Trim () : null;
 
 			// an alias line may leave the port blank and get the default. a line without one must say
 			int? port = null;
@@ -1444,7 +1491,8 @@ Operating System
 				Port = port,
 				Database = values[2],
 				User = values[3],
-				Password = values[4]
+				Password = values[4],
+				ServerSpn = spn
 			});
 		}
 
